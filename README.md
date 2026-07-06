@@ -272,7 +272,7 @@ Show, in order:
 - LLM navigation responding correctly to at least three different plain-English commands
 
 ### 3. Report
-Your report should demonstrate a deep understanding of the algorithms implemented and the architectural decisions made. Break your report down into the following sections, explaining not just *what* code you wrote, but *how* it works and *why* it behaves the way it does:
+Your report should demonstrate a deep understanding of the algorithms implemented and the architectural decisions made. You are also encouraged to attach relevant images, flowcharts, and RViz screenshots to visually support your explanations. Break your report down into the following sections, explaining not just *what* code you wrote, but *how* it works and *why* it behaves the way it does:
 
 *   **Teleoperation & Base Control:**
     *   Briefly explain your approach to mapping keystrokes to `Twist` messages. 
