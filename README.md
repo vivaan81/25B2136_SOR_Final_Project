@@ -259,7 +259,7 @@ ollama pull tinyllama
 ## Deliverables
 
 ### 1. Source Code
-- Completed implementations for all TODOs
+- Completed implementations for all TODOs along with comments describing what you are doing
 - Working ROS 2 package, building cleanly with `colcon build`
 - All provided launch files functioning unmodified
 
@@ -272,11 +272,33 @@ Show, in order:
 - LLM navigation responding correctly to at least three different plain-English commands
 
 ### 3. Report
-Briefly describe:
-- Your navigation FSM (or PID) design and how you tuned it
-- Your frontier detection and selection strategy
-- How you structured your LLM system prompt, what you tried that didn't work, and how prompt design affected the model's output quality
-- Challenges faced and what you'd improve given more time
+Your report should demonstrate a deep understanding of the algorithms implemented and the architectural decisions made. Break your report down into the following sections, explaining not just *what* code you wrote, but *how* it works and *why* it behaves the way it does:
+
+*   **Teleoperation & Base Control:**
+    *   Briefly explain your approach to mapping keystrokes to `Twist` messages. 
+    *   Discuss the "clean stop" requirement: why is it critical for robotic safety, and what exactly happens in the simulation if velocity commands are left hanging upon key release?
+
+*   **Custom Navigation (FSM Analysis):**
+    *   Detail your Finite State Machine design. What exact mathematical or sensor conditions trigger the transitions between `GOAL_SEEK`, `FIND_CLEAR`, `MOVE_CLEAR`, and `REALIGN`?
+    *   **Parameter Tuning:** What happens to the robot's behavior if you increase or decrease the front obstacle detection angle? How does altering the "clearance" threshold change the robot's pathing around objects?
+    *   Compare your FSM implementation to the provided `pid_controller.py` reference. In your observation, what are the pros and cons of using an FSM versus independent PID loops for obstacle avoidance?
+
+*   **Frontier Exploration & Mapping:**
+    *   Walk through your algorithm for finding and grouping frontier cells from a 1D occupancy grid array.
+    *   **Parameter Tuning:** What happens if the minimum frontier cluster size is set too small? What if it is set too large?
+    *   Explain your selection logic. You were asked to pick the *nearest* frontier—what would visually change in the exploration pattern if the robot always picked the *largest* frontier instead?
+
+*   **Dynamic Obstacle Tracking:**
+    *   Explain the logic and math behind your closing-ray detection. 
+    *   **Parameter Tuning:** Discuss the impact of tweaking `_lookback` frames and `_min_speed`. What happens to your tracker if `_lookback` is set to 1 frame versus 20 frames? What are the tradeoffs?
+    *   Describe your single-linkage clustering implementation. How does changing the distance threshold (`_cluster_r`) affect the number of RViz markers generated for a single moving object?
+
+*   **LLM Integration & Prompt Engineering:**
+    *   Include your final `_SYSTEM` prompt in the report. 
+    *   Document your prompt engineering process. What early prompt versions failed? Why did the model output unparseable text, and how did your final prompt structure fix it?
+    *   Explain your regex approach for JSON extraction. 
+    *   Discuss edge-case handling: How does your goal resolution logic gracefully handle hallucinations (e.g., the LLM making up a room name that isn't in `locations.yaml`)?
+
 
 ---
 
