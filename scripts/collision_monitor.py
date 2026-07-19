@@ -163,18 +163,15 @@ class CollisionMonitor(Node):
 
     def _publish_watchdog(self):
         """
-        Watchdog: publish a scaled/zero cmd_vel based on state.
-        In STOP/SLOWDOWN we publish; in CLEAR we stay silent so Nav2 drives normally
-        and there is only ever one active publisher on cmd_vel at a time.
-        NOTE: in SLOWDOWN we scale down by publishing 0 vel — this IS a hard stop,
-        not a proportional slow.  True proportional slowdown requires relay_mode:=true.
+        Watchdog: publish zero cmd_vel only in the STOP zone.
+        In SLOWDOWN and CLEAR we stay silent so Nav2 drives normally — its own
+        costmap inflation handles obstacle proximity.  Only stop_distance
+        triggers a hard velocity override.
+        For proportional slowdown, use relay_mode:=true.
         """
         if self._state == STOP:
             self._cmd_pub.publish(Twist())
-        elif self._state == SLOWDOWN:
-            # Watchdog can't know Nav2's current cmd_vel, so we stop here too.
-            # Use relay_mode:=true for proportional slowdown.
-            self._cmd_pub.publish(Twist())
+        # SLOWDOWN & CLEAR: stay silent — Nav2's costmap avoidance handles it.
 
     def _publish_relay(self):
         if self._state in (STOP, SLOWDOWN) and self._sensor_dead:

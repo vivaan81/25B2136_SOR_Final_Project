@@ -101,43 +101,112 @@ class ObstacleTracker(Node):
     def _scan_cb(self, msg: LaserScan):
         """
         Called on every incoming LaserScan.
-
-        Steps:
-          1. Append msg to self._buf. Return early if fewer than
-             self._lookback + 1 scans have been collected.
-          2. Retrieve the scan from self._lookback frames ago as prev.
-          3. Compute dt from the header timestamps. Return if dt <= 0.
-          4. For each ray i (up to the shorter of the two scans):
-               - Skip rays outside the valid range of either scan.
-               - Compute closing_speed = (r_prev - r_now) / dt.
-               - If closing_speed > self._min_speed, convert the ray
-                 endpoint to robot-frame Cartesian (x, y) using the
-                 ray angle and r_now, and collect it.
-          5. If no closing rays, call self._publish([], stamp) and return.
-          6. Look up the TF from self._map_frame to self._base_frame
-             (timeout 0.1 s). Return silently on failure.
-          7. Apply the 2-D rigid transform (translation + yaw from the
-             quaternion) to convert each robot-frame point to map frame.
-          8. Pass the map-frame points to self._cluster(), then
-             call self._publish(clusters, stamp).
         """
-        raise NotImplementedError
+        self._buf.append(msg)
+        if len(self._buf) < self._lookback + 1:
+            return
+            
+        prev = self._buf[-(self._lookback + 1)]
+        
+        t_now = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        t_prev = prev.header.stamp.sec + prev.header.stamp.nanosec * 1e-9
+        dt = t_now - t_prev
+        
+        if dt <= 0:
+            return
+            
+        closing_pts_robot = []
+        n_rays = min(len(msg.ranges), len(prev.ranges))
+        
+        for i in range(n_rays):
+            r_now = msg.ranges[i]
+            r_prev = prev.ranges[i]
+            
+            if not (msg.range_min <= r_now <= msg.range_max):
+                continue
+            if not (prev.range_min <= r_prev <= prev.range_max):
+                continue
+                
+            closing_speed = (r_prev - r_now) / dt
+            
+            if closing_speed > self._min_speed:
+                angle = msg.angle_min + i * msg.angle_increment
+                rx = r_now * math.cos(angle)
+                ry = r_now * math.sin(angle)
+                closing_pts_robot.append((rx, ry))
+                
+        if not closing_pts_robot:
+            self._publish([], msg.header.stamp)
+            return
+            
+        try:
+            tf = self._tf_lis.buffer.lookup_transform(
+                self._map_frame, self._base_frame, msg.header.stamp, timeout=rclpy.duration.Duration(seconds=0.1))
+        except Exception:
+            return
+            
+        tx = tf.transform.translation.x
+        ty = tf.transform.translation.y
+        q = tf.transform.rotation
+        
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                         1.0 - 2.0 * (q.y**2 + q.z**2))
+                         
+        map_pts = []
+        cos_yaw = math.cos(yaw)
+        sin_yaw = math.sin(yaw)
+        for rx, ry in closing_pts_robot:
+            mx = tx + rx * cos_yaw - ry * sin_yaw
+            my = ty + rx * sin_yaw + ry * cos_yaw
+            map_pts.append((mx, my))
+            
+        clusters = self._cluster(map_pts)
+        self._publish(clusters, msg.header.stamp)
 
     # ── TODO 2 — Single-linkage clustering ───────────────────────────────────
 
     def _cluster(self, pts: list[tuple[float, float]]) -> list[dict]:
         """
         Group a flat list of (x, y) map-frame points into clusters.
-
-        Two points belong to the same cluster if they are within
-        self._cluster_r metres of each other (single-linkage / flood-fill).
-
-        Return a list of dicts, one per cluster:
-          {'x': <centroid_x>, 'y': <centroid_y>, 'count': <num_points>}
-
-        Return [] if pts is empty.
         """
-        raise NotImplementedError
+        if not pts:
+            return []
+            
+        unvisited = set(range(len(pts)))
+        clusters = []
+        
+        while unvisited:
+            start_idx = unvisited.pop()
+            cluster_indices = [start_idx]
+            queue = deque([start_idx])
+            
+            while queue:
+                curr = queue.popleft()
+                curr_pt = pts[curr]
+                
+                neighbors = []
+                for n_idx in unvisited:
+                    n_pt = pts[n_idx]
+                    dist = math.hypot(n_pt[0] - curr_pt[0], n_pt[1] - curr_pt[1])
+                    if dist <= self._cluster_r:
+                        neighbors.append(n_idx)
+                        
+                for n_idx in neighbors:
+                    unvisited.remove(n_idx)
+                    cluster_indices.append(n_idx)
+                    queue.append(n_idx)
+                    
+            sum_x = sum(pts[i][0] for i in cluster_indices)
+            sum_y = sum(pts[i][1] for i in cluster_indices)
+            count = len(cluster_indices)
+            
+            clusters.append({
+                'x': sum_x / count,
+                'y': sum_y / count,
+                'count': count
+            })
+            
+        return clusters
 
     # ── Publish — do not modify ───────────────────────────────────────────────
 

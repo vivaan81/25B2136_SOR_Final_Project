@@ -99,7 +99,11 @@ class KeyboardTeleop(Node):
           msg.linear.x  = forward/backward speed  (m/s)
           msg.angular.z = left/right rotation rate (rad/s)
         """
-        raise NotImplementedError("TODO 1: build and publish a Twist from self._lin_x / self._ang_z")
+        msg = Twist()
+        with self._lock:
+            msg.linear.x = self._lin_x
+            msg.angular.z = self._ang_z
+        self._pub.publish(msg)
 
     # ── TODO 2: velocity helpers ──────────────────────────────────────────────
     def _set_velocity(self, lin_factor: float, ang_factor: float):
@@ -111,11 +115,15 @@ class KeyboardTeleop(Node):
 
         Acquire self._lock before writing.
         """
-        raise NotImplementedError("TODO 2a: set self._lin_x and self._ang_z from the given factors")
+        with self._lock:
+            self._lin_x = self._lin_speed * lin_factor
+            self._ang_z = self._ang_speed * ang_factor
 
     def _stop(self):
         """Set both self._lin_x and self._ang_z to 0.0 (acquire self._lock)."""
-        raise NotImplementedError("TODO 2b: zero out self._lin_x and self._ang_z")
+        with self._lock:
+            self._lin_x = 0.0
+            self._ang_z = 0.0
 
     def _change_speed(self, delta: float):
         """
@@ -123,33 +131,75 @@ class KeyboardTeleop(Node):
         Clamp to [SPEED_MIN, SPEED_MAX].
         Log the new values with self.get_logger().info(...).
         """
-        raise NotImplementedError("TODO 2c: clamp and update speed, then log the result")
+        self._lin_speed = max(SPEED_MIN, min(SPEED_MAX, self._lin_speed + delta))
+        self._ang_speed = max(SPEED_MIN, min(SPEED_MAX, self._ang_speed + delta))
+        self.get_logger().info(f'Speed changed: lin={self._lin_speed:.2f} m/s, ang={self._ang_speed:.2f} rad/s')
 
     # ── TODO 3: key reading loop ──────────────────────────────────────────────
     def read_keys(self):
         """
         Blocking loop that reads keypresses and updates velocity state.
-
-        Steps:
-        1. Save terminal settings with termios.tcgetattr(sys.stdin).
-        2. Print a short banner so the user knows what keys to press.
-        3. Loop while rclpy.ok():
-             a. Read one keypress (handle arrow-key escape sequences).
-             b. Ctrl-C ('\\x03') → break out of the loop.
-             c. SPACE           → call self._stop().
-             d. '+' or '='      → call self._change_speed(+step).
-             e. '-' or '_'      → call self._change_speed(-step).
-             f. Recognised motion key → call self._set_velocity(lin_f, ang_f).
-             g. Unknown key     → call self._stop() (stop-on-release semantics).
-        4. In a finally block:
-             - Restore terminal settings.
-             - Call self._stop() then self._publish_cb() to send a final
-               zero-velocity message before exiting.
-
-        Use tty.setraw(sys.stdin.fileno()) before each read and restore
-        settings immediately after — or wrap everything in a try/finally.
         """
-        raise NotImplementedError("TODO 3: implement the keypress reading loop")
+        import select
+        settings = termios.tcgetattr(sys.stdin)
+        print("Reading from keyboard")
+        print("---------------------------")
+        print("Use WASD or Arrow Keys to move")
+        print("Q/E for forward-left/right arcs")
+        print("SPACE to stop")
+        print("+/- to increase/decrease speed")
+        print("Ctrl-C to quit")
+        print("---------------------------")
+
+        try:
+            tty.setraw(sys.stdin.fileno())
+            while rclpy.ok():
+                # Wait for input with a 0.1 second timeout
+                rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
+                
+                if not rlist:
+                    # Timeout reached: no key is currently being pressed (released)
+                    self._stop()
+                    continue
+                    
+                ch = sys.stdin.read(1)
+                
+                if ch == '\x03':  # Ctrl-C
+                    break
+                    
+                if ch == '\x1b':  # Escape sequence (e.g. arrow keys)
+                    # Use a very short timeout for the remaining escape sequence bytes
+                    rlist2, _, _ = select.select([sys.stdin], [], [], 0.01)
+                    if rlist2:
+                        ch2 = sys.stdin.read(2)
+                        ch += ch2
+
+                # Handle input
+                if ch == ' ':
+                    self._stop()
+                elif ch == '+' or ch == '=':
+                    self._change_speed(SPEED_STEP)
+                elif ch == '-' or ch == '_':
+                    self._change_speed(-SPEED_STEP)
+                elif ch.lower() == 'w' or ch == '\x1b[A':
+                    self._set_velocity(1.0, 0.0)
+                elif ch.lower() == 's' or ch == '\x1b[B':
+                    self._set_velocity(-1.0, 0.0)
+                elif ch.lower() == 'a' or ch == '\x1b[D':
+                    self._set_velocity(0.0, 1.0)
+                elif ch.lower() == 'd' or ch == '\x1b[C':
+                    self._set_velocity(0.0, -1.0)
+                elif ch.lower() == 'q':
+                    self._set_velocity(1.0, 1.0)
+                elif ch.lower() == 'e':
+                    self._set_velocity(1.0, -1.0)
+                else:
+                    self._stop()
+
+        finally:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+            self._stop()
+            self._publish_cb()
 
 
 def main(args=None):

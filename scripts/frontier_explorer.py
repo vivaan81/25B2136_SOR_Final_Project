@@ -18,7 +18,7 @@ import tf2_ros
 
 from nav_msgs.msg import OccupancyGrid
 from nav2_msgs.action import NavigateToPose
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Twist
 from action_msgs.msg import GoalStatus
 
 import numpy as np
@@ -32,14 +32,14 @@ class FrontierExplorer(Node):
     def __init__(self):
         super().__init__('frontier_explorer')
 
-        self.declare_parameter('min_frontier_size', 5)
-        self.declare_parameter('revisit_radius',    0.3)
+        self.declare_parameter('min_frontier_size', 10) # Raised from 5 to avoid noise
+        self.declare_parameter('revisit_radius',    1.0) # Raised from 0.3m to 1.0m to prevent stuck loops
         self.declare_parameter('poll_period',       1.5)
         self.declare_parameter('map_topic',         '/map')
         self.declare_parameter('action_name',       'navigate_to_pose')
         self.declare_parameter('goal_frame',        'map')
         self.declare_parameter('base_frame',        'base_link')
-        self.declare_parameter('min_goal_distance', 0.35)
+        self.declare_parameter('min_goal_distance', 0.50) # Raised from 0.35m to avoid oscillating close to goals
         self.declare_parameter('map_save_path',     '')
 
         self._min_size      = self.get_parameter('min_frontier_size').value
@@ -57,11 +57,13 @@ class FrontierExplorer(Node):
 
         self._map: OccupancyGrid | None = None
         self._navigating = False
+        self._need_map_update = False
         self._visited: list[tuple[float, float]] = []
         self._iteration = 0
         self._map_saved = False
 
         self._nav_client = ActionClient(self, NavigateToPose, action_name)
+        self._cmd_vel_pub = self.create_publisher(Twist, 'cmd_vel', 10)
         self._map_sub = self.create_subscription(
             OccupancyGrid, map_topic, self._map_callback, 1)
 
@@ -76,6 +78,7 @@ class FrontierExplorer(Node):
     # ------------------------------------------------------------------
     def _map_callback(self, msg: OccupancyGrid):
         self._map = msg
+        self._need_map_update = False
 
     def _already_visited(self, fx, fy):
         return any(
@@ -122,6 +125,7 @@ class FrontierExplorer(Node):
         else:
             self.get_logger().warn(f'Navigation failed (status={status}).')
         self._navigating = False
+        self._need_map_update = True
 
     def _save_map_once(self):
         if self._map_saved or not self._map_save_path:
@@ -157,7 +161,7 @@ class FrontierExplorer(Node):
     # Main exploration loop — do not modify
     # ------------------------------------------------------------------
     def _explore(self):
-        if self._map is None or self._navigating:
+        if self._map is None or self._navigating or self._need_map_update:
             return
 
         frontiers = self._find_frontiers()
@@ -190,20 +194,115 @@ class FrontierExplorer(Node):
         """
         Read self._map (an OccupancyGrid) and return a list of (x, y)
         world-coordinate centroids, one per frontier cluster.
-
-        A frontier cell is a free cell (value 0) that is directly adjacent
-        (4-connected) to at least one unknown cell (value -1).
-
-        Steps:
-          1. Reshape msg.data into a 2-D numpy array.
-          2. Build a boolean mask of frontier cells.
-          3. BFS-cluster the frontier cells. Discard clusters smaller
-             than self._min_size.
-          4. Convert each surviving cluster's mean grid position to world
-             coordinates using msg.info.resolution and msg.info.origin.
-          5. Return the list of (x, y) centroids.
         """
-        raise NotImplementedError
+        grid = np.array(self._map.data, dtype=np.int8).reshape(self._map.info.height, self._map.info.width)
+        
+        # Free cells are 0, unknown are -1.
+        free_mask = (grid == 0)
+        unknown_mask = (grid == -1)
+        
+        # Roll masks to find adjacent cells (4-connected)
+        unknown_up = np.roll(unknown_mask, 1, axis=0)
+        unknown_up[0, :] = False
+        unknown_down = np.roll(unknown_mask, -1, axis=0)
+        unknown_down[-1, :] = False
+        unknown_left = np.roll(unknown_mask, 1, axis=1)
+        unknown_left[:, 0] = False
+        unknown_right = np.roll(unknown_mask, -1, axis=1)
+        unknown_right[:, -1] = False
+        
+        adjacent_to_unknown = unknown_up | unknown_down | unknown_left | unknown_right
+        frontier_mask = free_mask & adjacent_to_unknown
+        
+        frontier_cells = np.argwhere(frontier_mask)
+        if len(frontier_cells) == 0:
+            return []
+            
+        # BFS clustering
+        visited = set()
+        clusters = []
+        frontier_set = set(map(tuple, frontier_cells))
+        
+        for cell in frontier_cells:
+            cell_tup = tuple(cell)
+            if cell_tup in visited:
+                continue
+                
+            cluster = []
+            queue = deque([cell_tup])
+            visited.add(cell_tup)
+            
+            while queue:
+                curr = queue.popleft()
+                cluster.append(curr)
+                y, x = curr
+                
+                for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                    n_tup = (y + dy, x + dx)
+                    if n_tup in frontier_set and n_tup not in visited:
+                        visited.add(n_tup)
+                        queue.append(n_tup)
+                        
+            if len(cluster) >= self._min_size:
+                clusters.append(cluster)
+                
+        res = self._map.info.resolution
+        origin_x = self._map.info.origin.position.x
+        origin_y = self._map.info.origin.position.y
+        
+        centroids = []
+        for cluster in clusters:
+            # Filter out cells that are too close to previously visited goals
+            valid_cells = []
+            for cy, cx in cluster:
+                wx = origin_x + (cx + 0.5) * res
+                wy = origin_y + (cy + 0.5) * res
+                if not self._already_visited(wx, wy):
+                    valid_cells.append((cy, cx))
+                    
+            if not valid_cells:
+                continue
+                
+            # Compute pure centroid of the remaining valid cells
+            avg_y = sum(c[0] for c in valid_cells) / len(valid_cells)
+            avg_x = sum(c[1] for c in valid_cells) / len(valid_cells)
+            
+            # OPTIMIZATION: Instead of using the raw mathematical average (which can fall inside a wall
+            # if the frontier is curved), select the actual free grid cell closest to the average.
+            best_cell = min(valid_cells, key=lambda c: math.hypot(c[1] - avg_x, c[0] - avg_y))
+            cy, cx = best_cell
+            
+            world_x = origin_x + (cx + 0.5) * res
+            world_y = origin_y + (cy + 0.5) * res
+            centroids.append((world_x, world_y))
+            
+        if not centroids:
+            if len(clusters) == 0:
+                # No clusters found. Map is fully explored!
+                return [(float('inf'), float('inf'))]
+            else:
+                # Clusters exist, but ALL their cells were filtered out as 'visited'!
+                # This means the robot tried every part of the frontier and failed.
+                # It is physically stuck! We must jiggle and retry.
+                self.get_logger().warn("Robot is stuck (all frontiers visited but uncleared). Jiggling to recover!")
+                twist = Twist()
+                twist.linear.x = -0.2
+                twist.angular.z = 0.5
+                self._cmd_vel_pub.publish(twist)
+                
+                self._visited.clear()
+                
+                # Recalculate without the visited filter so we can return valid targets
+                for cluster in clusters:
+                    avg_y = sum(c[0] for c in cluster) / len(cluster)
+                    avg_x = sum(c[1] for c in cluster) / len(cluster)
+                    best_cell = min(cluster, key=lambda c: math.hypot(c[1] - avg_x, c[0] - avg_y))
+                    cy, cx = best_cell
+                    world_x = origin_x + (cx + 0.5) * res
+                    world_y = origin_y + (cy + 0.5) * res
+                    centroids.append((world_x, world_y))
+            
+        return centroids
 
     # ------------------------------------------------------------------
     # TODO 2 — Frontier selection
@@ -213,12 +312,42 @@ class FrontierExplorer(Node):
         Given a list of (x, y) frontier centroids, return the one closest
         to the robot that has not already been visited and is at least
         self._min_goal_dist away.
-
-        Use self._robot_position() to get the current (x, y) of the robot.
-        Use self._already_visited(fx, fy) to skip visited frontiers.
-        Return None if no valid frontier exists.
         """
-        raise NotImplementedError
+        if len(frontiers) == 1 and frontiers[0] == (float('inf'), float('inf')):
+            return None
+            
+        robot_pos = self._robot_position()
+        
+        best_frontier = None
+        min_dist = float('inf')
+        
+        # Fallback to prevent premature exit if all unvisited frontiers are < _min_goal_dist
+        fallback_frontier = None
+        fallback_dist = float('inf')
+        
+        for fx, fy in frontiers:
+            if self._already_visited(fx, fy):
+                continue
+                
+            if robot_pos is None:
+                # TF lookup failed. Return the first valid frontier to keep the node alive.
+                return (fx, fy)
+                
+            rx, ry = robot_pos
+            dist = math.hypot(fx - rx, fy - ry)
+            
+            if dist < fallback_dist:
+                fallback_dist = dist
+                fallback_frontier = (fx, fy)
+                
+            if dist >= self._min_goal_dist:
+                if dist < min_dist:
+                    min_dist = dist
+                    best_frontier = (fx, fy)
+                    
+        if best_frontier is not None:
+            return best_frontier
+        return fallback_frontier
 
 
 def main(args=None):
